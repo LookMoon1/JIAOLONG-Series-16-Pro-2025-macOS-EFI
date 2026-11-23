@@ -14,27 +14,27 @@ macOS 装在内置盘后，开机**总是直接进 Windows**，无法从内置 E
 
 ## 二、根因（三层，逐层排除）
 
-### 第一层：BIOS 的启动优先级是两级的
+### 2.1 第一层：BIOS 的启动优先级是两级的
 
 UEFI 固件的 Boot 列表顶层是**设备类别**（`usb key` / `hard disk` / `network` …），
 而 `hard disk` 类别**内部**先加载哪个 EFI 程序，由子菜单决定：
 
 ```text
 BIOS → Boot → Hard Drive BBS Priorities
-                （或 UEFI Hard Disk Drive BBS Priorities）
+                 （或 UEFI Hard Disk Drive BBS Priorities）
 ```
 
 该机原先这个子菜单的 `Boot Option #1` = **Windows Boot Manager**，所以永远进 Windows。
 
-### 第二层：在 OpenCore 里用 bcfg 加启动项，本机固件不认
+### 2.2 第二层：在 OpenCore 里用 bcfg 加启动项，本机固件不认
 
 在 UEFI Shell 里用 `bcfg boot add` 创建的条目，**确实写进了真实 NVRAM**
 （`bcfg boot dump` 能看到），但这个固件**不把它们纳入自启动列表**，
 也不会在 BIOS 可见列表里显示。
 
-> **结论：bcfg 路线在本机无效，不要再走。**
+> 📌 **结论**：bcfg 路线在本机无效，不要再走。
 
-### 第三层：两个 OpenCore 设置会造成"假象"或覆盖
+### 2.3 第三层：两个 OpenCore 设置会造成"假象"或覆盖
 
 | 设置 | 问题 |
 |---|---|
@@ -63,7 +63,7 @@ BIOS → Boot → Hard Drive BBS Priorities
 
 | 证据 | 说明 |
 |---|---|
-| 内置 EFI 分区根目录出现**本次启动的 OC 日志** | `opencore-2026-11-18-054900.txt`；**修复前内置 EFI 从无日志** |
+| 内置 EFI 分区根目录出现本次启动的 OC 日志 | `opencore-2026-11-18-054900.txt`；**修复前内置 EFI 从无日志** |
 | 该日志含 `OCB: Found 2 BootOrder entries` | 证明真实 BootOrder 已含 OC + Windows，且被内置 OC 读到 |
 | `kern.boottime` 与日志时间吻合 | 日志用 **UTC** 命名（比本地早 8 小时），13:49 本地 = 05:49 UTC |
 
@@ -92,7 +92,7 @@ BIOS → Hard Drive BBS Priorities → Boot Option #1 改回 Windows Boot Manage
 ```
 
 config 如需还原，用 `EFI/OC/config.plist.backup-pre-bootvar-*` 覆盖。
-**全程未改 Windows 引导文件与数据。**
+全程未改 Windows 引导文件与数据。
 
 ---
 

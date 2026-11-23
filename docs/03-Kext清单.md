@@ -11,7 +11,9 @@
 
 本 EFI 需要 **21 个 kext**（`Kernel → Add` 共 28 条，含 7 个 PlugIns 条目）。
 
-## 主 Kext（`Kernel → Add` 顺序即加载顺序）
+---
+
+## 一、主 Kext（`Kernel → Add` 顺序即加载顺序）
 
 > **完整条目定义**（含 `ExecutablePath` / `PlistPath` / `Enabled`）已导出为
 > [kernel-add-reference.json](kernel-add-reference.json)，可直接参考。
@@ -25,7 +27,7 @@
 | 4 | `AMFIPass.kext` | 1.4.1 | `com.dhinakg.AMFIPass` | 在 AMFI 开启状态下放行第三方 kext | [dhinakg/AMFIPass](https://github.com/dhinakg/AMFIPass/releases) | BSD-3-Clause |
 | 5 | `AppleMCEReporterDisabler.kext` | 1.2 | `org.xlnc.disabler.MCEReporter` | 禁用 `AppleMCEReporter`，防 AMD 平台 panic | [acidanthera/bugtracker](https://github.com/acidanthera/bugtracker) | BSD-3-Clause |
 | 6 | `BlueToolFixup.kext` | 2.7.3 | `as.acidanthera.BlueToolFixup` | 修复非 Broadcom 蓝牙在 macOS 12+ 的加载 | [acidanthera/BrcmPatchRAM](https://github.com/acidanthera/BrcmPatchRAM/releases) | BSD-3-Clause |
-| 7 | `BrightnessKeys.kext` | 1.0.4 | `as.acidanthera.BrightnessKeys` | Fn 亮度键映射（⚠️ **本机 Fn 键无效，此 kext 实际未起作用**，但保留无害） | [acidanthera/BrightnessKeys](https://github.com/acidanthera/BrightnessKeys/releases) | BSD-3-Clause |
+| 7 | `BrightnessKeys.kext` | 1.0.4 | `as.acidanthera.BrightnessKeys` | Fn 亮度键映射（✅ 本机实测有效，Fn+F11/F12 可调亮度） | [acidanthera/BrightnessKeys](https://github.com/acidanthera/BrightnessKeys/releases) | BSD-3-Clause |
 | 8 | `ECEnabler.kext` | 1.0.6 | `com.1Revenger1.ECEnabler` | 支持读取超 8 位的 EC 字段 | [1Revenger1/ECEnabler](https://github.com/1Revenger1/ECEnabler/releases) | MIT |
 | 9 | `NVMeFix.kext` | 1.1.4 | `org.acidanthera.NVMeFix` | NVMe 电源管理与兼容性修复 | [acidanthera/NVMeFix](https://github.com/acidanthera/NVMeFix/releases) | BSD-3-Clause |
 | 10 | `RestrictEvents.kext` | 1.1.7 | `as.vit9696.RestrictEvents` | 屏蔽不兼容提示、配合 `revpatch=sbvmm` | [acidanthera/RestrictEvents](https://github.com/acidanthera/RestrictEvents/releases) | BSD-3-Clause |
@@ -41,8 +43,8 @@
 | 20 | `WhateverGreen.kext` | 1.7.2 | `as.vit9696.WhateverGreen` | 显卡补丁框架 | [acidanthera/WhateverGreen](https://github.com/acidanthera/WhateverGreen/releases) | BSD-3-Clause |
 | 21 | `MechrevoEC.kext` | v9 | `com.local.MechrevoEC` | **性能监控**（只读 EC 采样，见 [panel/](../panel/)） | **本仓库自研**（源码在 [panel/kext/](../panel/kext/)） | MIT |
 
-> ### 🔊 关于 `VoodooHDA_BL.kext` 的两个关键点
->
+### 1.1 关于 `VoodooHDA_BL.kext` 的两个关键点
+
 > **1. 必须用 BL 版**。稳定版 3.6.8 依赖外部 `IOAudioFamily`，从 Big Sur 起
 > 直接 EFI 注入会报 `Invalid Parameter`。BL 版内嵌了 IOAudioFamily。
 >
@@ -56,7 +58,9 @@
 > 请从 [nullmoth/nvidia-macos-driver](https://github.com/nullmoth/nvidia-macos-driver/releases) 下载后
 > 在 macOS 里运行其 `install.sh`。**这是显卡能工作的前提。**
 
-## PlugIns（由父 kext 携带，`Kernel → Add` 也需单独登记）
+---
+
+## 二、PlugIns（由父 kext 携带，`Kernel → Add` 也需单独登记）
 
 | 名称 | 父 kext | 说明 |
 |---|---|---|
@@ -71,7 +75,7 @@
 > ⚠️ **`VoodooInput` 冲突**：`VoodooI2C` 和 `VoodooPS2Controller` 各带一份，
 > **只能启用一个**。本机启用的是 VoodooI2C 那份，PS2 的置 `Enabled=false`。
 
-### 如何把它们加入 `Kernel → Add`
+### 2.1 如何把它们加入 `Kernel → Add`
 
 仓库里 `Kernel → Add` 是**空数组**。你需要为每个 kext 加一条 dict，顺序严格如下
 （`Lilu` 必须在所有 Lilu 插件前，`VirtualSMC` 必须在 SMC 插件前）：
@@ -101,7 +105,7 @@
 
 ---
 
-## 非 Kext 组件（不在本仓库，需自行获取）
+## 三、非 Kext 组件（不在本仓库，需自行获取）
 
 | 组件 | 来源 | 说明 |
 |---|---|---|
@@ -128,7 +132,7 @@
 
 ---
 
-## ACPI（7 个 SSDT，**本仓库提供**）
+## 四、ACPI（7 个 SSDT，**本仓库提供**）
 
 | 文件 | 作用 |
 |---|---|
@@ -142,7 +146,7 @@
 
 ---
 
-## 关于许可证
+## 五、关于许可证
 
 本仓库**不包含任何第三方二进制**，因此不涉及 GPL 源码附带义务，
 也不涉及 NullMoth 的 PolyForm 非商业限制。
@@ -157,7 +161,7 @@
 | MIT | `ECEnabler` | 保留版权声明 |
 | PolyForm Noncommercial | NullMoth NVIDIA 驱动（装进 `/Library/Extensions`，不进 EFI） | **仅限非商业个人使用** |
 
-### 关于 `JiaoLongEC.kext`
+### 5.1 关于 `JiaoLongEC.kext`
 
 曾经有一份自制 `JiaoLongEC.kext`（`com.nullmoth.JiaoLongEC` 0.3.0）在本 EFI 中被尝试过，
 **现已从本仓库移除**，原因：
