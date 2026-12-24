@@ -1,6 +1,6 @@
 {
-  "_comment": "Kernel > Add 完整条目清单，仅供参考。仓库 config.plist 中该数组为空（纯配置版）。",
-  "count": 27,
+  "_comment": "Kernel > Add 完整条目清单（含 MechrevoEC.kext 共 28 条），仅供参考。仓库 config.plist 中该数组为空（纯配置版）；自研 MechrevoEC.kext 需从 panel/kext 自行编译。",
+  "count": 28,
   "entries": [
     {
       "index": 0,
@@ -217,6 +217,14 @@
       "PlistPath": "Contents/Info.plist",
       "Enabled": true,
       "Comment": ""
+    },
+    {
+      "index": 27,
+      "BundlePath": "MechrevoEC.kext",
+      "ExecutablePath": "Contents/MacOS/MechrevoEC",
+      "PlistPath": "Contents/Info.plist",
+      "Enabled": true,
+      "Comment": "MechrevoEC v11 (EC sensors + whitelisted fan/mode control, source in panel/kext)"
     }
   ]
 }

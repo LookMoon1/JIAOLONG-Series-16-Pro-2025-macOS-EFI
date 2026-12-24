@@ -1,10 +1,12 @@
 #!/bin/bash
 set -e
-cd "$(dirname "$0")"
-APP="机械革命性能面板.app"
+HERE="$(cd "$(dirname "$0")" && pwd)"
+cd "$HERE"
+APP="机械革命控制中心.app"
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS"
-swiftc -O -o "$APP/Contents/MacOS/MechrevoPanel" main.swift -framework AppKit
+swiftc -O -module-cache-path "$HERE/.module-cache" \
+  -o "$APP/Contents/MacOS/MechrevoControl" main.swift -framework Cocoa -framework IOKit -framework SwiftUI
 cp Info.plist "$APP/Contents/Info.plist"
-codesign --force --sign - --identifier com.local.MechrevoPanel "$APP" >/dev/null 2>&1 || true
+codesign --force --sign - --identifier com.local.MechrevoControl "$APP" >/dev/null 2>&1 || true
 echo "构建完成: $(pwd)/$APP"

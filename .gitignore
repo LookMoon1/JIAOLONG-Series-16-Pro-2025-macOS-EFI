@@ -40,3 +40,11 @@ build/
 dist/
 *.zip
 *.tar.gz
+
+# ---- panel 本地编译产物与模块缓存 ----
+.module-cache/
+*.kext/
+*.app/
+panel/cli/mecctl
+panel/cli/integration_test
+panel/cli/test_conn

@@ -22,7 +22,7 @@ issues = []
 
 
 def add(path, lineno, kind, text, hint=''):
-    issues.append((os.path.basename(path), lineno, kind, text.strip(), hint))
+    issues.append((os.path.relpath(path, ROOT).replace('\\', '/'), lineno, kind, text.strip(), hint))
 
 
 def check_file(path):
@@ -31,15 +31,21 @@ def check_file(path):
     except Exception:
         return
 
-    in_code = False
+    fence_len = 0
     for i, line in enumerate(lines, 1):
-        # 代码块开关
-        if line.strip().startswith('```'):
-            if line.strip() == '```' and not in_code:
-                add(path, i, '代码块缺语言标记', line, '改为 ```text 或 ```bash')
-            in_code = not in_code
+        # 代码块开关：按围栏反引号长度配对（支持 ````markdown 内嵌 ``` 示例）
+        stripped = line.strip()
+        m_fence = re.match(r'^(`{3,})(.*)$', stripped)
+        if m_fence:
+            ticks, info = len(m_fence.group(1)), m_fence.group(2).strip()
+            if fence_len == 0:
+                if not info:
+                    add(path, i, '代码块缺语言标记', line, '改为 ```text 或 ```bash')
+                fence_len = ticks
+            elif ticks >= fence_len and not info:
+                fence_len = 0
             continue
-        if in_code:
+        if fence_len:
             continue
 
         # 1. 表格第一列加粗
@@ -110,6 +116,12 @@ def main():
     for f in sorted(os.listdir(DOCS_DIR)):
         if f.endswith('.md'):
             check_file(os.path.join(DOCS_DIR, f))
+    for dirpath, _, filenames in os.walk(os.path.join(ROOT, 'panel')):
+        if '.module-cache' in dirpath:
+            continue
+        for fn in sorted(filenames):
+            if fn.endswith('.md'):
+                check_file(os.path.join(dirpath, fn))
     check_status_column()
 
     if not issues:

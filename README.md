@@ -67,7 +67,8 @@
 | 内置声卡 | ✅ | **VoodooHDA 3.7.1 BL 版**；扬声器 / 耳机孔 / 麦克风均可用（见 [docs/08](docs/08-内置声卡修复.md)） |
 | 亮度调节 | ✅ | `nvrmacpibl=1`，**控制中心滑块可用** |
 | Fn 组合键 | ✅ | **实际有效**（音量/亮度/键盘背光/静音等均可）；Fn+F1 睡死通病未修，F5/Sc/PrtSc 无效，详见上方表格 |
-| 性能面板 | ✅ | **自研只读 EC 驱动 + 面板 App + 桌面组件**（见 [panel/](panel/)） |
+| 处理器名称显示 | ✅ | `revpatch=sbvmm,cpuname` + RestrictEvents，关于本机显示 `AMD Ryzen 9 9955HX 16-Core Processor` |
+| EC 控制中心 | ✅ | **自研 `MechrevoEC` v11 驱动 + SwiftUI 控制中心 + 桌面组件**：真实风扇 RPM / 占空比 / 温度，支持软件切三档与一键强冷（见 [panel/](panel/)） |
 | USB | ✅ | USBToolBox + UTBDefault |
 | Windows 双启动 | ✅ | OC 菜单自动列出 Windows Boot Manager |
 | 睡眠 / 唤醒 | ⚠️ | 未系统验证 |
@@ -186,7 +187,7 @@
 ### 5.3 boot-args
 
 ```text
-debug=0x100 keepsyms=1 -amfipassbeta -vi2c-force-polling revpatch=sbvmm
+debug=0x100 keepsyms=1 -amfipassbeta -vi2c-force-polling revpatch=sbvmm,cpuname
 nvfb=1 nvaccel=1 nvfbheads=4 -nvkmsnosmooth amfi_get_out_of_my_way=0x1
 amfi=0x80 ipc_control_port_options=0 gfxrst=4
 nvrmacpibl=1 yyavic-cc=CN -yyavicnoverify
@@ -200,7 +201,7 @@ nvrmacpibl=1 yyavic-cc=CN -yyavicnoverify
 | `yyavic-cc=CN` | Wi-Fi 国家码（决定可用信道） |
 | `-yyavicnoverify` | 跳过 YYavicWiFi 的 build 检查，**见下方警告** |
 | `amfi=0x80 amfi_get_out_of_my_way=0x1` | **必需**，NullMoth 驱动依赖 |
-| `revpatch=sbvmm` | Tahoe 安全启动型号检查绕过 |
+| `revpatch=sbvmm,cpuname` | `sbvmm` 绕过 Tahoe 安全启动型号检查；`cpuname` 启用 RestrictEvents 自定义处理器品牌名（NVRAM `revcpuname`） |
 | `debug=0x100` | 保留调试信息（不刷屏），排查用 |
 | `keepsyms=1` | panic 时保留符号，**建议保留** |
 
@@ -245,15 +246,15 @@ nvrmacpibl=1 yyavic-cc=CN -yyavicnoverify
 
 ## 六、仓库说明
 
-### 6.1 本仓库是「纯配置版」
+### 6.1 本仓库不含 kext 二进制（纯配置思路）
 
-**本仓库只包含配置，不含任何第三方二进制。** 这是刻意的设计决定：
+本仓库**不提交任何 kext 二进制**与 PolyForm 许可组件；为便于直接引导，仓库跟踪了 BSD-3-Clause 等宽松许可的 OpenCore 本体与 5 个基础 UEFI 驱动。
 
 | 包含 | 不包含 |
 |---|---|
-| ✅ `config.plist`（已脱敏） | ❌ kext 二进制（GPL/专有许可，且全是上游现成的） |
-| ✅ 7 个 ACPI SSDT | ❌ OpenCore.efi / Drivers（请用官方 release） |
-| ✅ 完整文档与踩坑记录 | ❌ 开机主题资源（可选功能，占 3.4 MB） |
+| ✅ `config.plist`（已脱敏，`Kernel → Add` 为空） | ❌ 所有 `.kext` 二进制（GPL 源码义务，含自研 `MechrevoEC` 也只放源码） |
+| ✅ 7 个 ACPI SSDT + `docs/` 文档 + `scripts/` + `panel/` 源码 | ❌ `NullMothSafe.efi`（PolyForm 非商业许可）、`OpenShell.efi` |
+| ✅ OpenCore.efi、`BOOTx64.efi` 与 5 个 UEFI Drivers（BSD 系许可） | ❌ 开机主题资源 `Resources/`（可选功能） |
 
 **理由**：
 
@@ -273,10 +274,10 @@ EFI/
 ├── BOOT/
 │   └── BOOTx64.efi              ← 需从 OpenCorePkg 官方 release 获取
 └── OC/
-    ├── OpenCore.efi             ← 同上
+    ├── OpenCore.efi             ← 已随仓库提供（DBG-109-2026-11-08）
     ├── config.plist             ★ 本仓库核心（已脱敏，需填入三码）
     ├── ACPI/                    7 个 SSDT（本仓库提供）
-    ├── Drivers/                 5 个 UEFI 驱动（需从 OpenCorePkg 获取）
+    ├── Drivers/                 5 个 UEFI 驱动（已随仓库提供）
     ├── Kexts/                   ⚠️ 空 —— 需自行下载（见 [docs/03](docs/03-Kext清单.md)）
     ├── Resources/               ⚠️ 不含 —— 开关机主题，可选
     └── Tools/                   ⚠️ 不含 —— OpenShell 等调试工具，可选
@@ -301,8 +302,8 @@ EFI/
 | [docs/06-参考文献.md](docs/06-参考文献.md) | 决策来源、同类项目、致谢 | 追溯"为什么这么做" |
 | [docs/07-内置EFI引导修复.md](docs/07-内置EFI引导修复.md) | 不插 U 盘从内置盘引导 | 装完系统后 |
 | [docs/08-内置声卡修复.md](docs/08-内置声卡修复.md) | macOS 26 无声的解决（VoodooHDA） | 没声音时 |
-| [docs/09-EC驱动与性能面板.md](docs/09-EC驱动与性能面板.md) | 只读 EC 驱动、寄存器语义、事故记录 | 想了解性能面板时 |
-| [panel/](panel/) | 性能面板源码（kext + App + 桌面组件 + 工具） | 要编译或改面板时 |
+| [docs/09-EC驱动与性能面板.md](docs/09-EC驱动与性能面板.md) | `MechrevoEC` v11 驱动、寄存器语义、风扇边界、事故记录 | 想了解控制中心时 |
+| [panel/](panel/) | 控制中心源码（v11 kext + SwiftUI App + CLI + 桌面组件 + 键盘映射） | 要编译或改控制中心时 |
 | [docs/STYLE.md](docs/STYLE.md) | 文档排版规范 | 修改文档时 |
 | [AGENTS.md](AGENTS.md) | AI/自动化操作规范与 10 条红线 | 交给 agent 处理之前 |
 
@@ -325,6 +326,7 @@ EFI/
 - **[VisualTechStudio](https://github.com/VisualTechStudio/ASUS-TX-Gaming-7Pro-Ryzen-CN-OpenCore-EFI)** — 同配置（9955HX + RTX 5060）参考 EFI，本项目开机卡死的修复方案来源
 - [gqm321](https://github.com/gqm321/macos15-rtx5070-jiaolong) — 同机型（蛟龙 7845HX + RTX 5070）参考
 - [Dhinak G.](https://github.com/dhinakg) — AMFIPass、USBToolBox
+- [Linux `uniwill-laptop` 驱动](https://docs.kernel.org/wmi/devices/uniwill-laptop.html)、[xjyzs](https://github.com/xjyzs/mechrevo-jiaoling-16-pro-2025-Linux-fix)、[rmechrevo](https://github.com/Aut520/rmechrevo)、[mechrevo-console](https://github.com/XinLinYu/mechrevo-console) — Uniwill/蛟龙 EC 风扇与档位协议参考（详见 [docs/06](docs/06-参考文献.md)）
 
 > 完整的引用来源、许可证归属与二次开发建议见
 > **[docs/06-参考文献.md](docs/06-参考文献.md)**。

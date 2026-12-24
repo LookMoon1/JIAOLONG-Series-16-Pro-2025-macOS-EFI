@@ -10,10 +10,16 @@ struct Snapshot {
     var seq           = 0
     var failures      = 0
     var modeRaw       = -1
+    var modeLabel     = ""
     var cpuTemp       = -1
     var gpuTemp       = -1
     var cptmLimit     = -1
     var fanLevel      = -1
+    var cpuRpm        = -1
+    var gpuRpm        = -1
+    var cpuPwmPct     = -1.0
+    var gpuPwmPct     = -1.0
+    var isV11         = false
     var cpuLoad       = 0.0
     var memUsed       = 0.0
     var memTotal      = 0.0
@@ -99,7 +105,26 @@ final class Monitor {
             s.driverOK = true
             s.seq = seq
             s.failures = Raw.intProperty("Failures", io) ?? 0
-            if let mid = Raw.property("MidMap", io), mid.count >= 0x80 {
+            // v11 驱动：直接发布离散传感器属性（RPM / PWM / 温度 / PerfModeCode）
+            if let ver = Raw.intProperty("DriverVersion", io), ver >= 11,
+               Raw.intProperty("CpuFanRpm", io) != nil {
+                s.isV11 = true
+                s.cpuTemp = Raw.intProperty("CpuTemp", io) ?? -1
+                s.gpuTemp = Raw.intProperty("GpuTemp", io) ?? -1
+                s.cpuRpm = Raw.intProperty("CpuFanRpm", io) ?? -1
+                s.gpuRpm = Raw.intProperty("GpuFanRpm", io) ?? -1
+                s.cpuPwmPct = Double(Raw.intProperty("CpuFanPwmRaw", io) ?? 0) / 2.0
+                s.gpuPwmPct = Double(Raw.intProperty("GpuFanPwmRaw", io) ?? 0) / 2.0
+                let code = Raw.intProperty("PerfModeCode", io) ?? -1
+                let names = [0: "办公", 1: "均衡", 2: "狂暴", 3: "静音狂暴", 4: "自定义", 5: "自定义风扇"]
+                s.modeLabel = names[code] ?? "未知"
+                let boost = (Raw.intProperty("FanBoostActive", io) ?? 0) != 0
+                s.modeRaw = code
+                s.fanLevel = boost ? 7 : -1
+                if boost { s.modeLabel += "·强冷" }
+            }
+            // v9 只读驱动：从 MidMap / FanMap 窗口快照解析
+            if !s.isV11, let mid = Raw.property("MidMap", io), mid.count >= 0x80 {
                 s.cpuTemp   = Int(mid[0x449 - 0x430])
                 s.gpuTemp   = Int(mid[0x44F - 0x430])
                 s.cptmLimit = Int(mid[0x43E - 0x430])
@@ -388,9 +413,16 @@ final class WidgetDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         tempBar.fraction = hottest >= 0 ? min(1, Double(hottest) / 100.0) : 0
         tempBar.barColor = hottest >= 90 ? .systemRed : (hottest >= 75 ? .systemOrange : .systemTeal)
 
-        fanBar.captionLeft = "风扇档位"
-        fanBar.captionRight = s.fanLevel >= 0 ? "\(s.fanLevel) / 7" : "无数据"
-        fanBar.fraction = s.fanLevel >= 0 ? Double(s.fanLevel) / 7.0 : 0
+        if s.isV11 {
+            fanBar.captionLeft = "CPU / GPU 风扇"
+            fanBar.captionRight = s.cpuRpm >= 0
+                ? String(format: "%d / %d RPM · %.0f%%", s.cpuRpm, s.gpuRpm, s.cpuPwmPct) : "无数据"
+            fanBar.fraction = s.cpuPwmPct >= 0 ? min(1, max(0, s.cpuPwmPct / 100.0)) : 0
+        } else {
+            fanBar.captionLeft = "风扇档位"
+            fanBar.captionRight = s.fanLevel >= 0 ? "\(s.fanLevel) / 7" : "无数据"
+            fanBar.fraction = s.fanLevel >= 0 ? Double(s.fanLevel) / 7.0 : 0
+        }
         fanBar.barColor = .systemPurple
 
         gpuBar.captionLeft = "GPU 利用率"
@@ -416,7 +448,11 @@ final class WidgetDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             bits.append("电量 \(s.batteryPct)%\(s.charging ? " 充电中" : "")")
             bits.append(s.acPower ? "AC 供电" : "电池供电")
         }
-        if s.modeRaw >= 0 { bits.append("0x461=\(s.modeRaw)") }
+        if s.isV11 {
+            if !s.modeLabel.isEmpty { bits.append(s.modeLabel) }
+        } else if s.modeRaw >= 0 {
+            bits.append("0x461=\(s.modeRaw)")
+        }
         footLabel.stringValue = bits.joined(separator: " · ")
 
         let stamp = DateFormatter()

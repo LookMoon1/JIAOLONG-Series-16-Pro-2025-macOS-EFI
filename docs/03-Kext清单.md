@@ -9,7 +9,7 @@
 > NullMoth 驱动是 PolyForm 非商业许可 —— 打包分发风险大、收益小，
 > 而这些都是上游现成且持续更新的。
 
-本 EFI 需要 **21 个 kext**（`Kernel → Add` 共 28 条，含 7 个 PlugIns 条目）。
+本 EFI 需要 **21 个主 kext**（`Kernel → Add` 共 **28 条**：20 个第三方主 kext + 7 个第三方 PlugIns 条目 + 1 个自研 `MechrevoEC.kext`；PlugIns 单独展开登记、不重复计入主 kext 数）。自研驱动需按 [panel/README.md](../panel/README.md) 自行编译后放入 `Kexts/`。
 
 ---
 
@@ -30,7 +30,7 @@
 | 7 | `BrightnessKeys.kext` | 1.0.4 | `as.acidanthera.BrightnessKeys` | Fn 亮度键映射（✅ 本机实测有效，Fn+F11/F12 可调亮度） | [acidanthera/BrightnessKeys](https://github.com/acidanthera/BrightnessKeys/releases) | BSD-3-Clause |
 | 8 | `ECEnabler.kext` | 1.0.6 | `com.1Revenger1.ECEnabler` | 支持读取超 8 位的 EC 字段 | [1Revenger1/ECEnabler](https://github.com/1Revenger1/ECEnabler/releases) | MIT |
 | 9 | `NVMeFix.kext` | 1.1.4 | `org.acidanthera.NVMeFix` | NVMe 电源管理与兼容性修复 | [acidanthera/NVMeFix](https://github.com/acidanthera/NVMeFix/releases) | BSD-3-Clause |
-| 10 | `RestrictEvents.kext` | 1.1.7 | `as.vit9696.RestrictEvents` | 屏蔽不兼容提示、配合 `revpatch=sbvmm` | [acidanthera/RestrictEvents](https://github.com/acidanthera/RestrictEvents/releases) | BSD-3-Clause |
+| 10 | `RestrictEvents.kext` | 1.1.7 | `as.vit9696.RestrictEvents` | 屏蔽不兼容提示、配合 `revpatch=sbvmm,cpuname`（CPU 品牌名补丁） | [acidanthera/RestrictEvents](https://github.com/acidanthera/RestrictEvents/releases) | BSD-3-Clause |
 | 11 | `VirtualSMC.kext` | 1.3.9 | `as.vit9696.VirtualSMC` | **必需**，模拟 SMC 芯片 | [acidanthera/VirtualSMC](https://github.com/acidanthera/VirtualSMC/releases) | BSD-3-Clause |
 | 12 | `SMCBatteryManager.kext` | 1.3.9 | `ru.usrsse2.SMCBatteryManager` | 电池信息（本机受 EC 隐藏影响，无百分比） | VirtualSMC 包内插件 | BSD-3-Clause |
 | 13 | `SMCLightSensor.kext` | 1.3.9 | `ru.usrsse2.SMCLightSensor` | 环境光传感器 | VirtualSMC 包内插件 | BSD-3-Clause |
@@ -41,7 +41,7 @@
 | 18 | `VoodooI2CHID.kext` | 1 | `com.alexandred.VoodooI2CHID` | I2C HID 设备支持 | VoodooI2C 包内 | GPL-2.0 |
 | 19 | `VoodooPS2Controller.kext` | 2.3.8 | `as.acidanthera.voodoo.driver.PS2Controller` | **内建键盘**（PS/2） | [acidanthera/VoodooPS2](https://github.com/acidanthera/VoodooPS2/releases) | GPL-2.0 |
 | 20 | `WhateverGreen.kext` | 1.7.2 | `as.vit9696.WhateverGreen` | 显卡补丁框架 | [acidanthera/WhateverGreen](https://github.com/acidanthera/WhateverGreen/releases) | BSD-3-Clause |
-| 21 | `MechrevoEC.kext` | v9 | `com.local.MechrevoEC` | **性能监控**（只读 EC 采样，见 [panel/](../panel/)） | **本仓库自研**（源码在 [panel/kext/](../panel/kext/)） | MIT |
+| 21 | `MechrevoEC.kext` | v11（1.11） | `com.local.MechrevoEC` | **EC 传感器读取 + 风扇/档位白名单控制**（RPM、占空比、温度、切三档、一键强冷，见 [panel/](../panel/)） | **本仓库自研**（源码在 [panel/kext/](../panel/kext/)） | MIT |
 
 ### 1.1 关于 `VoodooHDA_BL.kext` 的两个关键点
 

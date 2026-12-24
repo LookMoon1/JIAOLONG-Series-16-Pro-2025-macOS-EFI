@@ -174,14 +174,16 @@ Fn 组合键**实际有效**。此前"Fn 无效、组合键会让整机重启"�
 
 | 项 | 状态 |
 |---|---|
-| `MechrevoEC.kext` | ✅ **已启用**（v9 只读采样，稳定） |
+| `MechrevoEC.kext` | ✅ **已启用**（v11 传感器采样 + 白名单控制，稳定） |
 | `SSDT-MechrevoData.aml` | ❌ **必须保持 `Enabled=False`**（文件在，不启用） |
 
 **原因**：2026-11-19 曾把该 SSDT 与改版驱动 v7 **同时启用**，
 导致 macOS **完全无法启动**，被迫进 Windows 修复。**元凶未定位**（无法确定是 SSDT、
 v7 驱动、还是两者组合）。
 
-**当前组合**（v9 驱动 + SSDT 禁用）是稳定的，**不要再改动**。
+**当前组合**（v11 驱动 + SSDT 禁用）是稳定的，**不要启用自定义 SSDT**。
+
+v11 只开放 6 个 `UserClient` 白名单 selector（版本查询、受限只读地址 `readReg`、三档模式、强冷、保留研究的 `setFanSpeed`、恢复自动）。**不要扩展任意地址写接口，也不要改写 `0x0741` 控制台在线位**。App 已移除本机固件不支持的「任意百分比锁转速」控件，勿恢复。
 
 其它禁令：
 
@@ -191,7 +193,7 @@ v7 驱动、还是两者组合）。
 - ✅ 改完必须 `plutil -lint` 验证
 
 性能面板相关详见 [docs/09-EC驱动与性能面板.md](docs/09-EC驱动与性能面板.md)
-与 [panel/](panel/)。
+与 [panel/](panel/)。CPU 显示名依赖 `boot-args` 中的 `revpatch=sbvmm,cpuname`（若只写 `revpatch=sbvmm` 会覆盖 NVRAM 同名变量导致 `cpuname` 失效，见 `docs/02`）。
 
 ---
 
@@ -261,7 +263,7 @@ ocvalidate EFI/OC/config.plist
 python3 scripts/validate.py EFI/OC/config.plist
 ```
 
-关注 9 项关键配置（`ExitBootServicesDelay=3000` 等）与 9 个 boot-args 是否齐全。
+关注 14 项关键配置（`ExitBootServicesDelay=3000` 等）与 10 个 boot-args（含 `revpatch=sbvmm,cpuname`）是否齐全。
 
 ### 5.2 判断某个改动是否安全
 
@@ -270,7 +272,7 @@ python3 scripts/validate.py EFI/OC/config.plist
 
 ### 5.3 添加 / 更新 kext（仅限使用者本地操作，不要提交进仓库）
 
-> ⚠️ 本仓库是纯配置版，`EFI/OC/Kexts/` 不存在是**正常状态**，不是缺失。
+> ⚠️ 本仓库不含任何 `.kext`，`EFI/OC/Kexts/` 不存在是**正常状态**，不是缺失（`config.plist` 中 `Kernel → Add` 也为空数组）。
 
 使用者本地要做的事：
 
@@ -281,11 +283,12 @@ python3 scripts/validate.py EFI/OC/config.plist
    `VirtualSMC` 在 `SMCBatteryManager` 之前）
 4. 检查 `VoodooInput.kext` 冲突：`VoodooI2C` 与 `VoodooPS2Controller` 各带一份，
    **只能启用一个**（本项目启用 VoodooI2C 那份，PS2 的置 `Enabled=false`）
-5. 跑校验
+5. 若需要自研 EC 控制中心：从 `panel/kext` 编译 `MechrevoEC.kext` 放入 `Kexts/` 并登记在 `WhateverGreen.kext` 之后（完整 28 条顺序见 `docs/kernel-add-reference.json`）
+6. 跑校验
 
 **你可以帮使用者**：说明顺序、排查缺失、解释 `validate.py` 的报错。
 
-**你不要做**：把二进制下载并提交到本仓库。这是刻意的设计决定。
+**你不要做**：把任何 `.kext` 二进制（含自研 `MechrevoEC.kext`）下载或编译后提交进本仓库。`panel/` 只收录源码。
 
 ### 5.4 准备发布 / 检查是否能公开
 
@@ -298,14 +301,14 @@ grep -r "C0[0-9A-Z]\{9\}" EFI/OC/config.plist
 ```
 
 然后读 [docs/04-许可证与归属.md](docs/04-许可证与归属.md)。
-**本仓库已是纯配置版，请不要把任何二进制加回来。**
+**请不要把任何 kext 二进制或含 PolyForm 许可的组件加进仓库。**
 
 ---
 
 ## 六、许可证约束（改代码/发布前必读）
 
-> **本仓库是「纯配置版」，不含任何第三方二进制。**
-> 下面的表是**使用者自行下载时**要注意的，也是**你如果要把二进制加回来**时必须遵守的。
+> **本仓库不提交任何 kext 二进制**（仅含 OpenCore 本体与基础 UEFI Drivers 等 BSD 系引导文件，以及 `panel/` 源码）。
+> 下面的表是**使用者自行下载 kext 时**要注意的，也是**你如果要把 kext 二进制加进分发包**时必须遵守的。
 
 | 许可证 | 组件 | 约束 |
 |---|---|---|
@@ -317,8 +320,8 @@ grep -r "C0[0-9A-Z]\{9\}" EFI/OC/config.plist
 
 **AI 助手特别注意**：
 
-- ❌ **不要**把任何 kext / `.efi` 二进制加进本仓库 —— 这是刻意的设计决定，不是遗漏
-- ❌ **不要**"为了方便"把 `JiaoLongEC.kext` 之类自制组件加回来（已因失效和风险移除）
+- ❌ **不要**把任何 `.kext` 二进制加进本仓库，也不要新增 PolyForm 许可的 `.efi`（如 `NullMothSafe.efi`）—— 仓库已跟踪的 OpenCore 本体与基础 Drivers 属既有例外，无需重复添加其他 `.efi`
+- ❌ **不要**把任何 `.kext` 二进制（包括自研 `MechrevoEC.kext` 或已废弃的 `JiaoLongEC.kext`）提交进 git 仓库；自研驱动只提交 `panel/` 下的源码
 - ✅ 使用者需要二进制时，**指向上游 releases 链接**，不要代存
 
 ---

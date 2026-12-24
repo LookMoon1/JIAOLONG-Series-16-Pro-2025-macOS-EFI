@@ -45,6 +45,7 @@ REQUIRED_ARGS = [
     "-vi2c-force-polling",   # 触控板
     "yyavic-cc=CN",          # Wi-Fi 国家码
     "-yyavicnoverify",       # Wi-Fi build 门槛
+    "revpatch=sbvmm,cpuname",  # 安全启动绕过 + 自定义 CPU 品牌名
 ]
 
 # 代表"尚未脱敏"的真实三码特征（占位符则通过）

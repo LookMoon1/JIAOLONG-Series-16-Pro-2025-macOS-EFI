@@ -1,435 +1,635 @@
-//  机械革命 · 性能面板（只读）
-//  数据来源：本项目自研只读驱动 MechrevoEC 发布的 IORegistry 属性 + 系统自带接口
-//  不写任何硬件寄存器
+import Cocoa
+import IOKit
+import SwiftUI
 
-import AppKit
+// ==================== IOKit 控制通道（与实测通过的版本完全一致） ====================
 
-// MARK: - 数据模型
+private let kSelGetVersion: UInt32 = 0
+private let kSelSetMode: UInt32 = 2
+private let kSelSetBoost: UInt32 = 3
+private let kSelRestoreAuto: UInt32 = 5
 
-struct Snapshot {
-    var driverOK      = false
-    var seq           = 0
-    var failures      = 0
-    var modeRaw       = -1          // 0x461，档位指纹
-    var cpuTemp       = -1          // 0x449
-    var gpuTemp       = -1          // 0x44F (VGAT)
-    var cptmLimit     = -1          // 0x43E (CPTM)
-    var fanLevel      = -1          // 0xD8
-    var fanHist: [Int] = []         // 0xD0-0xD7 占空比历史
-    var cpuLoad       = 0.0
-    var memUsed       = 0.0
-    var memTotal      = 0.0
-    var gpuUtil       = -1.0
-    var vramUsedMB    = -1.0
-    var vramTotalMB   = -1.0
-    var batteryPct    = -1
-    var charging      = false
-    var acPower       = false
-    var timestamp     = Date()
+private func regInt(_ service: io_object_t, _ key: String) -> Int? {
+    guard let cf = IORegistryEntryCreateCFProperty(service, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() else { return nil }
+    return (cf as? NSNumber)?.intValue
 }
 
-// MARK: - 采集
-
-enum Raw {
-    static func run(_ path: String, _ args: [String]) -> String {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: path)
-        p.arguments = args
-        let pipe = Pipe()
-        p.standardOutput = pipe
-        p.standardError = FileHandle.nullDevice
-        do { try p.run() } catch { return "" }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        return String(data: data, encoding: .utf8) ?? ""
-    }
-
-    static func property(_ name: String, _ text: String) -> [UInt8]? {
-        guard let r = text.range(of: "\"\(name)\" = <") else { return nil }
-        let rest = text[r.upperBound...]
-        guard let end = rest.firstIndex(of: ">") else { return nil }
-        let hex = rest[..<end].filter { $0.isHexDigit }
-        guard hex.count % 2 == 0 else { return nil }
-        var out = [UInt8]()
-        out.reserveCapacity(hex.count / 2)
-        var idx = hex.startIndex
-        while idx < hex.endIndex {
-            let next = hex.index(idx, offsetBy: 2)
-            if let b = UInt8(hex[idx..<next], radix: 16) { out.append(b) }
-            idx = next
-        }
-        return out.isEmpty ? nil : out
-    }
-
-    static func number(after key: String, in text: String) -> Double? {
-        guard let r = text.range(of: key) else { return nil }
-        var rest = text[r.upperBound...]
-        rest = rest.drop(while: { $0 == " " || $0 == "\t" || $0 == "=" })
-        let digits = rest.prefix(while: { $0.isNumber || $0 == "." })
-        return Double(digits)
-    }
-
-    static func intProperty(_ name: String, _ text: String) -> Int? {
-        guard let r = text.range(of: "\"\(name)\" = ") else { return nil }
-        let line = text[r.upperBound...].prefix(while: { $0 != "\n" })
-        return Int(line.trimmingCharacters(in: .whitespacesAndNewlines))
-    }
+private func regBool(_ service: io_object_t, _ key: String) -> Bool {
+    guard let cf = IORegistryEntryCreateCFProperty(service, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue() else { return false }
+    return (cf as? NSNumber)?.boolValue ?? false
 }
 
-final class Monitor {
+final class ECModel: ObservableObject {
+    @Published var modeCode: Int = -1          // 0办公 1均衡 2狂暴 3静音狂暴 4自定义 5自定义风扇
+    @Published var boostActive: Bool = false
+    @Published var cpuRpm: Int = -1
+    @Published var gpuRpm: Int = -1
+    @Published var cpuPwm: Double = 0
+    @Published var gpuPwm: Double = 0
+    @Published var cpuTemp: Int = -1
+    @Published var gpuTemp: Int = -1
+    @Published var connected: Bool = false
+    @Published var mafanRaw: Int = 0
+    @Published var failures: Int = 0
+    @Published var seq: Int = 0
+    @Published var toast: String = ""
+    @Published var toastOK: Bool = true
+    @Published var quitRestore: Bool = true
+
+    private var service: io_object_t = 0
+    private var conn: io_connect_t = 0
+    private var userClientVerified = false
     private var timer: Timer?
+    private var toastWork: DispatchWorkItem?
 
-    func start(_ handler: @escaping (Snapshot) -> Void) {
-        tick(handler)
-        timer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
-            self?.tick(handler)
-        }
-        RunLoop.main.add(timer!, forMode: .common)
-    }
-
-    private func tick(_ handler: @escaping (Snapshot) -> Void) {
-        DispatchQueue.global(qos: .utility).async {
-            let snap = self.collect()
-            DispatchQueue.main.async { handler(snap) }
+    init() {
+        connectDriver()
+        refresh()
+        timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            self?.tick()
         }
     }
 
-    private func collect() -> Snapshot {
-        var s = Snapshot()
+    deinit {
+        timer?.invalidate()
+        closeConn()
+        if service != 0 { IOObjectRelease(service) }
+    }
 
-        // 1) 驱动数据
-        let io = Raw.run("/usr/sbin/ioreg", ["-c", "MechrevoEC", "-r", "-d", "1"])
-        if let seq = Raw.intProperty("Seq", io), seq > 0 {
-            s.driverOK = true
-            s.seq = seq
-            s.failures = Raw.intProperty("Failures", io) ?? 0
+    private func closeConn() {
+        if conn != 0 { IOServiceClose(conn); conn = 0 }
+    }
 
-            if let mid = Raw.property("MidMap", io), mid.count >= 0x80 {
-                s.cpuTemp   = Int(mid[0x449 - 0x430])
-                s.gpuTemp   = Int(mid[0x44F - 0x430])
-                s.cptmLimit = Int(mid[0x43E - 0x430])
-                s.modeRaw   = Int(mid[0x461 - 0x430])
+    func connectDriver() {
+        if service == 0 {
+            service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("MechrevoEC"))
+        }
+        guard service != 0 else { return }
+
+        if !userClientVerified {
+            closeConn()
+            var c: io_connect_t = 0
+            if IOServiceOpen(service, mach_task_self_, 0, &c) == KERN_SUCCESS {
+                conn = c
+                var out: [UInt64] = [0]
+                var count: UInt32 = 1
+                let r = IOConnectCallScalarMethod(conn, kSelGetVersion, nil, 0, &out, &count)
+                userClientVerified = (r == KERN_SUCCESS && out[0] >= 11)
             }
-            if let fan = Raw.property("FanMap", io), fan.count >= 0x0A {
-                s.fanHist  = (0..<8).map { Int(fan[$0]) }
-                s.fanLevel = Int(fan[0x08])
+        }
+    }
+
+    func callScalar(_ sel: UInt32, _ inputs: [UInt64] = []) -> (IOReturn, UInt64) {
+        guard connected else { return (kIOReturnNotReady, 0) }
+        let ins = inputs
+        var out: [UInt64] = [0]
+        var outCount: UInt32 = 1
+        let r = ins.withUnsafeBufferPointer { p in
+            IOConnectCallScalarMethod(conn, sel, p.baseAddress, UInt32(ins.count), &out, &outCount)
+        }
+        return (r, out[0])
+    }
+
+    func refresh() {
+        if service == 0 { connectDriver(); return }
+        if conn == 0 || !userClientVerified { connectDriver() }
+
+        connected = userClientVerified && conn != 0
+        let modeCodeVal = regInt(service, "PerfModeCode") ?? 100
+        modeCode = modeCodeVal
+        boostActive = (regInt(service, "FanBoostActive") ?? 0) == 1
+        cpuRpm = regInt(service, "CpuFanRpm") ?? -1
+        gpuRpm = regInt(service, "GpuFanRpm") ?? -1
+        cpuPwm = Double(regInt(service, "CpuFanPwmRaw") ?? 0) / 2.0
+        gpuPwm = Double(regInt(service, "GpuFanPwmRaw") ?? 0) / 2.0
+        cpuTemp = regInt(service, "CpuTemp") ?? -1
+        gpuTemp = regInt(service, "GpuTemp") ?? -1
+        mafanRaw = regInt(service, "MafanRaw") ?? 0
+        failures = regInt(service, "Failures") ?? 0
+        seq = regInt(service, "Seq") ?? 0
+        _ = regBool(service, "ProbeOK")
+    }
+
+    private func tick() {
+        refresh()
+    }
+
+    private func flash(_ text: String, ok: Bool = true, autoClear: Bool = false) {
+        toastWork?.cancel()
+        toast = text
+        toastOK = ok
+        if autoClear {
+            let work = DispatchWorkItem { [weak self] in
+                self?.toast = ""
             }
+            toastWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5.0, execute: work)
         }
+    }
 
-        // 2) CPU 负载
-        let psOut = Raw.run("/bin/ps", ["-A", "-o", "%cpu"])
-        var total = 0.0
-        for line in psOut.split(separator: "\n").dropFirst() {
-            if let v = Double(line.trimmingCharacters(in: .whitespacesAndNewlines)) { total += v }
+    func setMode(_ m: Int) {
+        guard connected else { flash("控制通道未就绪，请稍候重试", ok: false); return }
+        let (r, _) = callScalar(kSelSetMode, [UInt64(m)])
+        let names = ["办公", "均衡", "狂暴"]
+        if r == KERN_SUCCESS {
+            flash("已切换至「\(names[m])」模式", ok: true, autoClear: true)
+        } else {
+            flash("模式切换失败 (0x\(String(UInt32(bitPattern: r), radix: 16)))", ok: false)
         }
-        let ncpu = Double(Raw.run("/usr/sbin/sysctl", ["-n", "hw.ncpu"]).trimmingCharacters(in: .whitespacesAndNewlines)) ?? 16
-        s.cpuLoad = min(100.0, total / max(ncpu, 1))
+        refresh()
+    }
 
-        // 3) 内存：按字段名精确取值，页大小从 vm_stat 头部读取
-        if let totalStr = Double(Raw.run("/usr/sbin/sysctl", ["-n", "hw.memsize"]).trimmingCharacters(in: .whitespacesAndNewlines)) {
-            s.memTotal = totalStr / 1_073_741_824.0
+    func setBoost(_ on: Bool) {
+        guard connected else { flash("控制通道未就绪，请稍候重试", ok: false); return }
+        let (r, _) = callScalar(kSelSetBoost, [on ? 1 : 0])
+        if r == KERN_SUCCESS {
+            flash(on ? "强冷开启指令已发送，风扇正在加速至全速" : "已退出强冷，正在恢复原档位风扇曲线", ok: true, autoClear: true)
+        } else {
+            flash("强冷指令失败 (0x\(String(UInt32(bitPattern: r), radix: 16)))", ok: false)
         }
-        let vm = Raw.run("/usr/bin/vm_stat", [])
-        var pageSize = 4096.0
-        if let r = vm.range(of: "page size of ") {
-            let digits = vm[r.upperBound...].prefix(while: { $0.isNumber })
-            if let ps = Double(digits) { pageSize = ps }
+        refresh()
+    }
+
+    func restoreAuto() {
+        guard connected else { flash("控制通道未就绪", ok: false); return }
+        let (r, _) = callScalar(kSelRestoreAuto)
+        if r == KERN_SUCCESS {
+            flash("已关闭强冷并恢复 EC 自动风扇调速", ok: true, autoClear: true)
+        } else {
+            flash("恢复自动失败 (0x\(String(UInt32(bitPattern: r), radix: 16)))", ok: false)
         }
-        func vmField(_ key: String) -> Double {
-            for line in vm.split(separator: "\n") {
-                let t = line.trimmingCharacters(in: .whitespacesAndNewlines)
-                if t.hasPrefix(key) {
-                    let digits = t.filter { $0.isNumber }
-                    if let v = Double(digits) { return v }
+        refresh()
+    }
+
+    func cleanupOnQuit() {
+        timer?.invalidate()
+        if quitRestore && connected {
+            _ = callScalar(kSelRestoreAuto)
+        }
+        closeConn()
+        if service != 0 { IOObjectRelease(service); service = 0 }
+    }
+}
+
+// ==================== 主题色与视觉组件 ====================
+
+private extension Color {
+    static let bgTop    = Color(red: 0.055, green: 0.065, blue: 0.095)
+    static let bgBottom = Color(red: 0.09,  green: 0.105, blue: 0.155)
+    static let cardBg   = Color.white.opacity(0.045)
+    static let office   = Color(red: 0.20, green: 0.83, blue: 0.60)  // 清新绿
+    static let balanced = Color(red: 0.25, green: 0.75, blue: 1.00)  // 冰蓝
+    static let rage     = Color(red: 1.00, green: 0.38, blue: 0.32)  // 活力红橙
+    static let boost    = Color(red: 1.00, green: 0.55, blue: 0.20)  // 琥珀橙
+    static let subText  = Color(red: 0.60, green: 0.64, blue: 0.72)
+}
+
+struct GlassCard<Content: View>: View {
+    let content: Content
+    init(@ViewBuilder _ c: () -> Content) { self.content = c() }
+
+    var body: some View {
+        content
+            .padding(18)
+            .background(
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .fill(Color.white.opacity(0.045))
+                    .background(
+                        RoundedRectangle(cornerRadius: 20, style: .continuous)
+                            .fill(Color(red: 0.11, green: 0.13, blue: 0.19).opacity(0.75))
+                    )
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .stroke(
+                        LinearGradient(colors: [Color.white.opacity(0.14), Color.white.opacity(0.03)],
+                                       startPoint: .topLeading, endPoint: .bottomTrailing),
+                        lineWidth: 1
+                    )
+            )
+            .shadow(color: Color.black.opacity(0.28), radius: 14, x: 0, y: 8)
+    }
+}
+
+struct ModeButtonStyle: ViewModifier {
+    let selected: Bool
+    let color: Color
+    func body(content: Content) -> some View {
+        content
+            .frame(maxWidth: .infinity)
+            .frame(height: 72)
+            .background(
+                RoundedRectangle(cornerRadius: 15, style: .continuous)
+                    .fill(selected ? LinearGradient(colors: [color.opacity(0.32), color.opacity(0.14)], startPoint: .topLeading, endPoint: .bottomTrailing) : LinearGradient(colors: [Color.white.opacity(0.04), Color.white.opacity(0.03)], startPoint: .top, endPoint: .bottom))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 15, style: .continuous)
+                    .stroke(selected ? color.opacity(0.85) : Color.white.opacity(0.08), lineWidth: selected ? 1.5 : 1)
+            )
+            .shadow(color: selected ? color.opacity(0.25) : .clear, radius: 12, x: 0, y: 4)
+            .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+    }
+}
+
+struct FanGaugeCard: View {
+    let title: String
+    let rpm: Int
+    let pwm: Double
+    let accentA: Color
+    let accentB: Color
+
+    var body: some View {
+        VStack(spacing: 10) {
+            HStack {
+                Text(title)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(.white.opacity(0.88))
+                Spacer()
+                Text(String(format: "PWM %.0f%%", pwm))
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(.subText)
+            }
+
+            ZStack {
+                Circle()
+                    .stroke(Color.white.opacity(0.07), lineWidth: 10)
+                Circle()
+                    .trim(from: 0, to: CGFloat(max(0, min(100, pwm))) / 100.0)
+                    .stroke(AngularGradient(gradient: Gradient(colors: [accentA, accentB, accentA]), center: .center),
+                            style: StrokeStyle(lineWidth: 10, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+                    .animation(.easeOut(duration: 0.6), value: pwm)
+
+                VStack(spacing: 1) {
+                    Text(rpm >= 0 ? "\(rpm)" : "--")
+                        .font(.system(size: 23, weight: .bold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundColor(.white)
+                    Text("RPM")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(.subText)
+                        .tracking(1.5)
                 }
             }
-            return 0
+            .frame(width: 118, height: 118)
+            .padding(.vertical, 2)
+
+            // 线性占空比小条
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.white.opacity(0.07))
+                    Capsule()
+                        .fill(LinearGradient(colors: [accentA, accentB], startPoint: .leading, endPoint: .trailing))
+                        .frame(width: geo.size.width * CGFloat(max(0, min(100, pwm))) / 100.0)
+                }
+            }
+            .frame(height: 5)
         }
-        let usedPages = vmField("Pages active:")
-                      + vmField("Pages wired down:")
-                      + vmField("Pages occupied by compressor:")
-        s.memUsed = min(s.memTotal, usedPages * pageSize / 1_073_741_824.0)
-
-        // 3.5) GPU 利用率与显存（来自 NVIDIA 加速器对象，只读）
-        let gpu = Raw.run("/usr/sbin/ioreg", ["-rc", "NVAccel"])
-        if let u = Raw.number(after: "\"GPU Core Utilization %\"", in: gpu) {
-            s.gpuUtil = u
-        }
-        if let used = Raw.number(after: "\"inUseVidMemoryBytes\"", in: gpu) {
-            s.vramUsedMB = used / 1_048_576.0
-        }
-        let pci = Raw.run("/usr/sbin/ioreg", ["-c", "IOPCIDevice", "-r", "-d", "1"])
-        if let total = Raw.number(after: "\"VRAM,totalsize\"", in: pci) {
-            s.vramTotalMB = total / 1_048_576.0
-        }
-
-        // 4) 电量与供电
-        let batt = Raw.run("/usr/bin/pmset", ["-g", "batt"])
-        if let r = batt.range(of: "Now drawing from '") {
-            s.acPower = batt[r.upperBound...].hasPrefix("AC Power")
-        }
-        if let pctR = batt.range(of: "%") {
-            let before = batt[..<pctR.lowerBound].suffix(4)
-            if let v = Int(before.trimmingCharacters(in: .whitespacesAndNewlines)) { s.batteryPct = v }
-        }
-        s.charging = batt.contains("; charging;") || batt.contains("; AC attached;")
-
-        s.timestamp = Date()
-        return s
-    }
-
-}
-
-// MARK: - 视图组件
-
-final class BarView: NSView {
-    var fraction: Double = 0 { didSet { needsDisplay = true } }
-    var barColor: NSColor = .systemTeal { didSet { needsDisplay = true } }
-    var captionLeft: String = "" { didSet { needsDisplay = true } }
-    var captionRight: String = "" { didSet { needsDisplay = true } }
-
-    override func draw(_ dirtyRect: NSRect) {
-        let trackH: CGFloat = 10
-        let trackRect = NSRect(x: 0, y: bounds.height - trackH - 2, width: bounds.width, height: trackH)
-        NSColor(white: 0.24, alpha: 1).setFill()
-        NSBezierPath(roundedRect: trackRect, xRadius: trackH/2, yRadius: trackH/2).fill()
-
-        let w = max(0, min(1, fraction)) * bounds.width
-        if w > 1 {
-            barColor.setFill()
-            NSBezierPath(roundedRect: NSRect(x: 0, y: trackRect.minY, width: w, height: trackH),
-                         xRadius: trackH/2, yRadius: trackH/2).fill()
-        }
-
-        let attrsL: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 12, weight: .medium),
-            .foregroundColor: NSColor(white: 0.86, alpha: 1)]
-        let attrsR: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold),
-            .foregroundColor: barColor]
-        captionLeft.draw(at: NSPoint(x: 0, y: 0), withAttributes: attrsL)
-        let rSize = captionRight.size(withAttributes: attrsR)
-        captionRight.draw(at: NSPoint(x: bounds.width - rSize.width, y: 0), withAttributes: attrsR)
+        .padding(14)
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(Color.white.opacity(0.035))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(Color.white.opacity(0.06), lineWidth: 1)
+        )
     }
 }
 
-final class SparkView: NSView {
-    var values: [Int] = [] { didSet { needsDisplay = true } }
+// ==================== 主界面 ====================
 
-    override func draw(_ dirtyRect: NSRect) {
-        NSColor(white: 0.18, alpha: 1).setFill()
-        NSBezierPath(roundedRect: bounds, xRadius: 6, yRadius: 6).fill()
-        guard values.count > 1 else { return }
-        let mx = max(1, values.max() ?? 1)
-        let mn = values.min() ?? 0
-        let span = max(1, mx - mn)
-        let path = NSBezierPath()
-        for (i, v) in values.enumerated() {
-            let x = bounds.width * CGFloat(i) / CGFloat(values.count - 1)
-            let y = 6 + (bounds.height - 12) * CGFloat(Double(v - mn) / Double(span))
-            if i == 0 { path.move(to: NSPoint(x: x, y: y)) } else { path.line(to: NSPoint(x: x, y: y)) }
+struct ContentView: View {
+    @ObservedObject var model: ECModel
+
+    private var accent: Color {
+        if model.boostActive { return .boost }
+        switch model.modeCode {
+        case 0: return .office
+        case 2, 3: return .rage
+        default: return .balanced
         }
-        NSColor.systemOrange.setStroke()
-        path.lineWidth = 2
-        path.stroke()
+    }
+
+    private var modeTitle: String {
+        switch model.modeCode {
+        case 0: return "办公模式"
+        case 1: return "均衡模式"
+        case 2: return "狂暴模式"
+        case 3: return "静音狂暴"
+        case 4: return "自定义模式"
+        case 5: return "自定义风道"
+        default: return "读取中…"
+        }
+    }
+
+    private var modeDesc: String {
+        var base = ""
+        switch model.modeCode {
+        case 0: base = "静音优先 · 日常轻办公"
+        case 1: base = "均衡调度 · 性能与噪音平衡"
+        case 2: base = "满血释放 · 高性能散热风道"
+        case 3: base = "低噪高性能 · 静音狂暴策略"
+        default: base = "EC 自定义策略生效中"
+        }
+        return base
+    }
+
+    private var modeItems: [(title: String, sub: String, icon: String, color: Color)] {
+        [("办公", "静音低噪", "leaf.fill", .office),
+         ("均衡", "日常使用", "speedometer", .balanced),
+         ("狂暴", "满血性能", "bolt.fill", .rage)]
+    }
+
+    var body: some View {
+        ZStack {
+            LinearGradient(colors: [.bgTop, .bgBottom], startPoint: .top, endPoint: .bottom)
+            // 顶部随档位色变化的氛围光晕（背景层内嵌渐变，不产生越界溢出）
+            Color.clear
+                .background(
+                    RadialGradient(gradient: Gradient(colors: [accent.opacity(0.24), .clear]),
+                                   center: UnitPoint(x: 0.55, y: -0.05), startRadius: 10, endRadius: 430)
+                )
+                .animation(.easeInOut(duration: 0.6), value: accent)
+
+            VStack(spacing: 14) {
+                // 顶部标题栏（留出左上角红绿灯位置）
+                HStack(alignment: .center, spacing: 12) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(LinearGradient(colors: [accent, accent.opacity(0.6)], startPoint: .topLeading, endPoint: .bottomTrailing))
+                            .frame(width: 40, height: 40)
+                            .shadow(color: accent.opacity(0.4), radius: 10, x: 0, y: 4)
+                        Image(systemName: "fanblades.fill")
+                            .font(.system(size: 20, weight: .bold))
+                            .foregroundColor(.white)
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("机械革命控制中心")
+                            .font(.system(size: 19, weight: .bold))
+                            .foregroundColor(.white)
+                        Text("JIAOLONG 16 Pro  ·  EC CONTROL CENTER")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundColor(.subText)
+                            .tracking(0.8)
+                    }
+                    Spacer()
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(model.connected ? Color.green : Color.yellow)
+                            .frame(width: 7, height: 7)
+                            .shadow(color: (model.connected ? Color.green : Color.yellow).opacity(0.8), radius: 5)
+                        Text(model.connected ? "v11 已连接" : "未连接")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(model.connected ? Color.green : Color.yellow)
+                    }
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 6)
+                    .background(Capsule().fill(Color.white.opacity(0.06)))
+                    .overlay(Capsule().stroke((model.connected ? Color.green : Color.yellow).opacity(0.3), lineWidth: 1))
+                }
+                .padding(.top, 22)
+                .padding(.horizontal, 4)
+
+                // 性能模式卡片
+                GlassCard {
+                    VStack(alignment: .leading, spacing: 14) {
+                        HStack(alignment: .firstTextBaseline) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 8) {
+                                    Text("当前档位")
+                                        .font(.system(size: 12, weight: .medium))
+                                        .foregroundColor(.subText)
+                                    if model.boostActive {
+                                        Text("强冷运行中")
+                                            .font(.system(size: 10, weight: .bold))
+                                            .foregroundColor(.white)
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 2)
+                                            .background(Capsule().fill(Color.boost))
+                                    }
+                                }
+                                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                                    Text(modeTitle)
+                                        .font(.system(size: 25, weight: .heavy))
+                                        .foregroundColor(accent)
+                                    Text(modeDesc)
+                                        .font(.system(size: 12))
+                                        .foregroundColor(.subText)
+                                }
+                            }
+                            Spacer()
+                            VStack(alignment: .trailing, spacing: 2) {
+                                Text("0x751")
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundColor(.subText)
+                                Text(String(format: "0x%02X", model.mafanRaw))
+                                    .font(.system(size: 15, weight: .semibold, design: .monospaced))
+                                    .foregroundColor(.white.opacity(0.85))
+                            }
+                        }
+
+                        HStack(spacing: 11) {
+                            ForEach(0..<3, id: \.self) { i in
+                                let item = modeItems[i]
+                                Button(action: { model.setMode(i) }) {
+                                    VStack(spacing: 4) {
+                                        Image(systemName: item.icon)
+                                            .font(.system(size: 19, weight: .bold))
+                                        Text(item.title)
+                                            .font(.system(size: 14, weight: .bold))
+                                        Text(item.sub)
+                                            .font(.system(size: 10))
+                                            .foregroundColor(model.modeCode == i && !model.boostActive ? Color.white.opacity(0.85) : .subText)
+                                    }
+                                    .foregroundColor(model.modeCode == i && !model.boostActive ? item.color : Color.white.opacity(0.82))
+                                }
+                                .buttonStyle(.plain)
+                                .modifier(ModeButtonStyle(selected: model.modeCode == i && !model.boostActive, color: item.color))
+                            }
+                        }
+                    }
+                }
+
+                // 散热与风扇监控卡片
+                GlassCard {
+                    VStack(spacing: 14) {
+                        HStack {
+                            Label("散热与风扇转速", systemImage: "wind")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(.white.opacity(0.88))
+                            Spacer()
+                            HStack(spacing: 10) {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "thermometer.medium")
+                                        .font(.system(size: 12, weight: .bold))
+                                    Text(model.cpuTemp >= 0 ? "\(model.cpuTemp)°C" : "--°")
+                                        .font(.system(size: 13, weight: .bold, design: .rounded))
+                                        .monospacedDigit()
+                                }
+                                .foregroundColor(.orange)
+                                .padding(.horizontal, 10).padding(.vertical, 5)
+                                .background(Capsule().fill(Color.orange.opacity(0.12)))
+
+                                HStack(spacing: 4) {
+                                    Image(systemName: "cpu")
+                                        .font(.system(size: 11, weight: .bold))
+                                    Text(model.gpuTemp >= 0 ? "\(model.gpuTemp)°C" : "--°")
+                                        .font(.system(size: 13, weight: .bold, design: .rounded))
+                                        .monospacedDigit()
+                                }
+                                .foregroundColor(.red.opacity(0.9))
+                                .padding(.horizontal, 10).padding(.vertical, 5)
+                                .background(Capsule().fill(Color.red.opacity(0.12)))
+                            }
+                        }
+
+                        HStack(spacing: 12) {
+                            FanGaugeCard(title: "CPU 风扇", rpm: model.cpuRpm, pwm: model.cpuPwm, accentA: .balanced, accentB: Color.indigo.opacity(0.85))
+                            FanGaugeCard(title: "GPU 风扇", rpm: model.gpuRpm, pwm: model.gpuPwm, accentA: .office, accentB: .balanced)
+                        }
+
+                        // 一键强冷大按钮
+                        Button(action: { model.setBoost(!model.boostActive) }) {
+                            HStack(spacing: 10) {
+                                Image(systemName: "fanblades.fill")
+                                    .font(.system(size: 18, weight: .bold))
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(model.boostActive ? "强冷运行中 · 点击关闭" : "一键强冷")
+                                        .font(.system(size: 14, weight: .bold))
+                                    Text(model.boostActive ? "双风扇全速运转中" : "双风扇瞬间拉满，快速排出积热")
+                                        .font(.system(size: 10, weight: .medium))
+                                        .foregroundColor(model.boostActive ? Color.white.opacity(0.88) : .subText)
+                                }
+                                Spacer()
+                                Text(model.boostActive ? "ON" : "OFF")
+                                    .font(.system(size: 11, weight: .heavy, design: .monospaced))
+                                    .padding(.horizontal, 9).padding(.vertical, 4)
+                                    .background(Capsule().fill(model.boostActive ? Color.white.opacity(0.22) : Color.white.opacity(0.07)))
+                            }
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 16)
+                            .frame(height: 54)
+                            .background(
+                                RoundedRectangle(cornerRadius: 15, style: .continuous)
+                                    .fill(model.boostActive
+                                          ? LinearGradient(colors: [.boost, Color(red: 0.93, green: 0.32, blue: 0.25)], startPoint: .leading, endPoint: .trailing)
+                                          : LinearGradient(colors: [Color.white.opacity(0.07), Color.white.opacity(0.045)], startPoint: .top, endPoint: .bottom))
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 15, style: .continuous)
+                                    .stroke(model.boostActive ? Color.boost.opacity(0.9) : Color.white.opacity(0.1), lineWidth: 1)
+                            )
+                            .shadow(color: model.boostActive ? Color.boost.opacity(0.35) : .clear, radius: 12, x: 0, y: 4)
+                            .contentShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                // 底部快捷操作卡片
+                GlassCard {
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack(spacing: 12) {
+                            Button(action: { model.restoreAuto() }) {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "arrow.clockwise")
+                                        .font(.system(size: 13, weight: .bold))
+                                    Text("恢复自动风扇")
+                                        .font(.system(size: 13, weight: .semibold))
+                                }
+                                .foregroundColor(.white)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 38)
+                                .background(RoundedRectangle(cornerRadius: 11).fill(Color.white.opacity(0.08)))
+                                .overlay(RoundedRectangle(cornerRadius: 11).stroke(Color.white.opacity(0.12), lineWidth: 1))
+                            }
+                            .buttonStyle(.plain)
+
+                            Toggle("退出 App 时恢复自动", isOn: $model.quitRestore)
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundColor(.white.opacity(0.9))
+                                .toggleStyle(.switch)
+                                .tint(.balanced)
+                                .frame(width: 200)
+                                .padding(.leading, 4)
+                        }
+
+                        Text("「办公 / 均衡 / 狂暴」同时调整风扇调速区间；本机固件不支持软件锁定任意百分比转速。恢复自动会交还固件托管，机身物理性能键始终可用。")
+                            .font(.system(size: 10.5))
+                            .foregroundColor(.subText)
+                            .lineSpacing(3)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
+                // 底部状态栏
+                HStack(spacing: 8) {
+                    if !model.toast.isEmpty {
+                        Image(systemName: model.toastOK ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                            .font(.system(size: 12, weight: .semibold))
+                        Text(model.toast)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .lineLimit(1)
+                    } else {
+                        Text("监控正常 · 每 1 秒自动刷新")
+                            .font(.system(size: 11))
+                    }
+                    Spacer()
+                    Text("采样 #\(model.seq)  ·  失败 \(model.failures)")
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundColor(.subText)
+                }
+                .foregroundColor(model.toast.isEmpty ? .subText : (model.toastOK ? .green : Color.red))
+                .padding(.horizontal, 6)
+                .padding(.bottom, 14)
+            }
+            .padding(.horizontal, 18)
+        }
+        .frame(width: 560, height: 760)
+        .preferredColorScheme(.dark)
     }
 }
 
-final class ModeBadge: NSView {
-    var text: String = "未标定" { didSet { needsDisplay = true } }
-    var color: NSColor = .systemGray { didSet { needsDisplay = true } }
-
-    override func draw(_ dirtyRect: NSRect) {
-        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 10, yRadius: 10)
-        color.withAlphaComponent(0.16).setFill()
-        path.fill()
-        color.setStroke()
-        path.lineWidth = 1
-        path.stroke()
-
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 26, weight: .bold),
-            .foregroundColor: color]
-        let size = text.size(withAttributes: attrs)
-        text.draw(at: NSPoint(x: (bounds.width - size.width)/2, y: (bounds.height - size.height)/2),
-                  withAttributes: attrs)
-    }
-}
-
-// MARK: - 档位标定表
-
-// 现场采样结论：三档对应 0x461 的三个稳定值
-// 126 / 100 / 200 依次由按键循环产生；按"占空上限"推断 200 最高、100 最低
-let modeTable: [Int: (String, NSColor)] = [
-    126: ("均衡", .systemTeal),
-    100: ("办公", .systemGreen),
-    200: ("狂暴", .systemRed),
-]
-
-// MARK: - App
+// ==================== App 启动 ====================
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     var window: NSWindow!
-    var badge: ModeBadge!
-    var cpuBar: BarView!
-    var memBar: BarView!
-    var tempBar: BarView!
-    var fanBar: BarView!
-    var gpuUtilBar: BarView!
-    var vramBar: BarView!
-    var spark: SparkView!
-    var statusLabel: NSTextField!
-    var detailLabel: NSTextField!
-    var monitor = Monitor()
-    var tempHistory: [Double] = []
+    let model = ECModel()
 
-    func applicationDidFinishLaunching(_ n: Notification) {
-        buildUI()
-        monitor.start { [weak self] snap in self?.render(snap) }
-    }
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.appearance = NSAppearance(named: .darkAqua)
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
-
-    private func label(_ s: String, size: CGFloat, weight: NSFont.Weight, color: NSColor) -> NSTextField {
-        let l = NSTextField(labelWithString: s)
-        l.font = NSFont.systemFont(ofSize: size, weight: weight)
-        l.textColor = color
-        return l
-    }
-
-    private func buildUI() {
-        let w: CGFloat = 460, h: CGFloat = 720
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: w, height: h),
-                          styleMask: [.titled, .closable, .miniaturizable],
-                          backing: .buffered, defer: false)
-        window.title = "机械革命 · 性能面板（只读）"
+        window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 560, height: 760),
+            styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "机械革命控制中心"
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        window.backgroundColor = NSColor(red: 0.06, green: 0.07, blue: 0.10, alpha: 1.0)
+        window.isMovableByWindowBackground = true
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: ContentView(model: model))
+        window.setContentSize(NSSize(width: 560, height: 760))
         window.center()
-        window.backgroundColor = NSColor(calibratedWhite: 0.10, alpha: 1)
-        window.appearance = NSAppearance(named: .darkAqua)
-
-        let content = NSView(frame: NSRect(x: 0, y: 0, width: w, height: h))
-        window.contentView = content
-
-        var y = h - 24
-
-        func place(_ v: NSView, _ height: CGFloat, topGap: CGFloat = 10) {
-            y -= topGap + height
-            v.frame = NSRect(x: 24, y: y, width: w - 48, height: height)
-            content.addSubview(v)
-        }
-
-        place(label("蛟龙16 Pro · 性能模式", size: 12, weight: .regular, color: NSColor(white: 0.62, alpha: 1)), 16, topGap: 0)
-        y -= 4
-
-        badge = ModeBadge()
-        badge.frame = NSRect(x: 24, y: y - 84, width: w - 48, height: 76)
-        content.addSubview(badge)
-        y -= 84 + 10
-
-        cpuBar = BarView(); place(cpuBar, 34)
-        memBar = BarView(); place(memBar, 34)
-        tempBar = BarView(); place(tempBar, 34)
-        fanBar = BarView(); place(fanBar, 34)
-        gpuUtilBar = BarView(); place(gpuUtilBar, 34)
-        vramBar = BarView(); place(vramBar, 34)
-
-        place(label("CPU 温度趋势（近 2 分钟）", size: 11, weight: .regular,
-                    color: NSColor(white: 0.55, alpha: 1)), 14, topGap: 14)
-        spark = SparkView()
-        spark.frame = NSRect(x: 24, y: y - 54, width: w - 48, height: 50)
-        content.addSubview(spark)
-        y -= 54 + 12
-
-        detailLabel = label("", size: 11, weight: .regular, color: NSColor(white: 0.60, alpha: 1))
-        detailLabel.maximumNumberOfLines = 3
-        place(detailLabel, 46)
-
-        statusLabel = label("正在读取…", size: 11, weight: .regular, color: NSColor(white: 0.45, alpha: 1))
-        statusLabel.frame = NSRect(x: 24, y: 14, width: w - 48, height: 16)
-        content.addSubview(statusLabel)
-
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    private func render(_ s: Snapshot) {
-        // 档位
-        if let m = modeTable[s.modeRaw] {
-            badge.text = m.0
-            badge.color = m.1
-        } else if s.modeRaw >= 0 {
-            badge.text = "未标定 (\(s.modeRaw))"
-            badge.color = .systemGray
-        } else {
-            badge.text = "无数据"
-            badge.color = .systemGray
-        }
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        return true
+    }
 
-        cpuBar.captionLeft = "CPU 负载"
-        cpuBar.captionRight = String(format: "%.0f%%", s.cpuLoad)
-        cpuBar.fraction = s.cpuLoad / 100.0
-        cpuBar.barColor = s.cpuLoad > 80 ? .systemRed : (s.cpuLoad > 50 ? .systemOrange : .systemTeal)
-
-        let memFrac = s.memTotal > 0 ? s.memUsed / s.memTotal : 0
-        memBar.captionLeft = "内存占用"
-        memBar.captionRight = String(format: "%.1f / %.0f GB", s.memUsed, s.memTotal)
-        memBar.fraction = memFrac
-        memBar.barColor = .systemBlue
-
-        let hottest = max(s.cpuTemp, s.gpuTemp)
-        tempBar.captionLeft = "CPU 温度 / GPU 温度"
-        tempBar.captionRight = (s.cpuTemp >= 0 && s.gpuTemp >= 0)
-            ? "\(s.cpuTemp)°C / \(s.gpuTemp)°C" : "无数据"
-        tempBar.fraction = hottest >= 0 ? min(1, Double(hottest) / 100.0) : 0
-        tempBar.barColor = hottest >= 90 ? .systemRed : (hottest >= 75 ? .systemOrange : .systemTeal)
-
-        fanBar.captionLeft = "风扇档位（EC 0xD8）"
-        fanBar.captionRight = s.fanLevel >= 0 ? "\(s.fanLevel) / 7" : "无数据"
-        fanBar.fraction = s.fanLevel >= 0 ? Double(s.fanLevel) / 7.0 : 0
-        fanBar.barColor = .systemPurple
-
-        if s.cpuTemp >= 0 {
-            tempHistory.append(Double(s.cpuTemp))
-            if tempHistory.count > 60 { tempHistory.removeFirst() }
-        }
-        gpuUtilBar.captionLeft = "GPU 利用率"
-        gpuUtilBar.captionRight = s.gpuUtil >= 0 ? String(format: "%.0f%%", s.gpuUtil) : "无数据"
-        gpuUtilBar.fraction = s.gpuUtil >= 0 ? s.gpuUtil / 100.0 : 0
-        gpuUtilBar.barColor = s.gpuUtil > 80 ? .systemRed : (s.gpuUtil > 40 ? .systemOrange : .systemTeal)
-
-        let vramPct = s.vramTotalMB > 0 ? s.vramUsedMB / s.vramTotalMB : 0
-        vramBar.captionLeft = "显存占用"
-        vramBar.captionRight = (s.vramUsedMB >= 0 && s.vramTotalMB > 0)
-            ? String(format: "%.0f MB / %.1f GB (%.0f%%)", s.vramUsedMB, s.vramTotalMB / 1024.0, vramPct * 100)
-            : "无数据"
-        vramBar.fraction = max(0, min(1, vramPct))
-        vramBar.barColor = .systemIndigo
-
-        spark.values = tempHistory.map { Int($0) }
-
-        var bits: [String] = []
-        if s.batteryPct >= 0 {
-            bits.append("电量 \(s.batteryPct)%\(s.charging ? "（充电中）" : "")")
-            bits.append(s.acPower ? "AC 供电" : "电池供电")
-        }
-        if s.cptmLimit >= 0 { bits.append("温度限值 0x43E = \(s.cptmLimit)") }
-        if s.modeRaw >= 0 { bits.append("档位寄存器 0x461 = \(s.modeRaw)") }
-        detailLabel.stringValue = bits.joined(separator: " · ")
-
-        let stamp = DateFormatter()
-        stamp.dateFormat = "HH:mm:ss"
-        if s.driverOK {
-            statusLabel.stringValue = "驱动在线 · 采样 #\(s.seq) · 读取失败 \(s.failures) · 更新 \(stamp.string(from: s.timestamp))"
-            statusLabel.textColor = NSColor(white: 0.45, alpha: 1)
-        } else {
-            statusLabel.stringValue = "驱动未加载（MechrevoEC 未匹配）· 仅显示系统数据"
-            statusLabel.textColor = .systemOrange
-        }
+    func applicationWillTerminate(_ notification: Notification) {
+        model.cleanupOnQuit()
     }
 }
 
 let app = NSApplication.shared
+app.setActivationPolicy(.regular)
 let delegate = AppDelegate()
 app.delegate = delegate
-app.setActivationPolicy(.regular)
 app.run()
