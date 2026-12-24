@@ -116,12 +116,13 @@ def main():
     for f in sorted(os.listdir(DOCS_DIR)):
         if f.endswith('.md'):
             check_file(os.path.join(DOCS_DIR, f))
-    for dirpath, _, filenames in os.walk(os.path.join(ROOT, 'panel')):
-        if '.module-cache' in dirpath:
-            continue
-        for fn in sorted(filenames):
-            if fn.endswith('.md'):
-                check_file(os.path.join(dirpath, fn))
+    for sub in ('panel', 'known-issues'):
+        for dirpath, _, filenames in os.walk(os.path.join(ROOT, sub)):
+            if '.module-cache' in dirpath:
+                continue
+            for fn in sorted(filenames):
+                if fn.endswith('.md'):
+                    check_file(os.path.join(dirpath, fn))
     check_status_column()
 
     if not issues:

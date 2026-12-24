@@ -337,7 +337,7 @@ boot-args: -v debug=0x100
 
 ## 十三、Fn 组合键表述基准
 
-Fn 组合键的正确结论（本机实测，5 处逐键表必须与此一致）：
+Fn 组合键的正确结论（本机实测，5 处逐键表必须与此一致：AGENTS.md、docs/01、docs/02、docs/05 与 known-issues/keyboard-and-sleep.md）：
 
 | 组合键 | 功能 | 结果 |
 |---|---|---|
